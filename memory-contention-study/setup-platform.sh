@@ -8,6 +8,7 @@
 #   * power mode MAXN (all 12 cores online), jetson_clocks, fan at max
 #   * CPU governor "performance", scaling_min = scaling_max = cpuinfo_max
 #   * GPU devfreq min = max = top rate
+#   * VIC (camera preprocessing engine) devfreq min = max = top rate
 #   * EMC pinned via the bwmgr devfreq node (max by default, or a lower fixed
 #     step for the Phase 4 EMC sweep)
 #   * all movable IRQs on the housekeeping cluster, irqbalance stopped
@@ -33,6 +34,7 @@ NVPMODEL_CONF="/etc/nvpmodel.conf"
 
 CPU_SYSFS="/sys/devices/system/cpu"
 GPU_DEVFREQ="/sys/class/devfreq/17000000.gpu"
+VIC_DEVFREQ="/sys/class/devfreq/15340000.vic"
 EMC_DEVFREQ="/sys/class/devfreq/bwmgr"
 FAN_PWM="$(ls /sys/devices/platform/pwm-fan*/hwmon/hwmon*/pwm1 2>/dev/null | head -n1 || true)"
 
@@ -111,6 +113,7 @@ current_mode_id()   { nvpmodel -q 2>/dev/null | sed -n '2p' | tr -d '[:space:]';
 
 emc_rates()   { tr ' ' '\n' < "$EMC_DEVFREQ/available_frequencies" | sed '/^$/d' | sort -n; }
 gpu_top()     { tr ' ' '\n' < "$GPU_DEVFREQ/available_frequencies" | sed '/^$/d' | sort -n | tail -n1; }
+vic_rates()   { tr ' ' '\n' < "$VIC_DEVFREQ/available_frequencies" | sed '/^$/d' | sort -n; }
 hz_to_mhz()   { awk -v hz="$1" 'BEGIN { printf "%g", hz / 1e6 }'; }
 
 # Resolve a user-supplied EMC rate to one of the available rates, in Hz.
@@ -159,6 +162,8 @@ save_state() {
         | grep -v 'Device or resource busy' >&2 || true
     [[ -s $STATE_DIR/l4t_dfs.conf ]] || die "jetson_clocks --store wrote nothing to $STATE_DIR/l4t_dfs.conf"
     cat "$CPU_SYSFS"/cpufreq/policy*/scaling_governor 2>/dev/null > "$STATE_DIR/cpu_governors" || true
+    # jetson_clocks does not manage the VIC, so save its window here.
+    printf '%s %s\n' "$(cat "$VIC_DEVFREQ/min_freq")" "$(cat "$VIC_DEVFREQ/max_freq")" > "$STATE_DIR/vic_freq"
     cat /proc/sys/kernel/perf_event_paranoid > "$STATE_DIR/perf_event_paranoid"
     cat /proc/irq/default_smp_affinity > "$STATE_DIR/default_smp_affinity"
     : > "$STATE_DIR/irq_affinity"
@@ -217,6 +222,14 @@ pin_gpu() {
     say "GPU fixed at $(hz_to_mhz "$top") MHz"
 }
 
+pin_vic() {
+    local top
+    top=$(vic_rates | tail -n1)
+    echo "$top" > "$VIC_DEVFREQ/max_freq"
+    echo "$top" > "$VIC_DEVFREQ/min_freq"
+    say "VIC fixed at $(hz_to_mhz "$top") MHz"
+}
+
 pin_emc() {
     local target="$1"
     # Open the window fully, then close it on the target, so the write order
@@ -270,6 +283,7 @@ cmd_apply() {
     jetson_clocks --fan
     pin_cpus
     pin_gpu
+    pin_vic
     pin_emc "$emc_hz"
     [[ -n $FAN_PWM ]] && say "fan PWM $(cat "$FAN_PWM")/255"
     head2 "IRQs"
@@ -314,6 +328,16 @@ cmd_restore() {
     # The EMC and GPU windows are restored by jetson_clocks; reopen the EMC
     # max in case a Phase 4 step lowered it.
     emc_rates | tail -n1 > "$EMC_DEVFREQ/max_freq"
+    # VIC: the saved window, or the full range if apply ran before the VIC
+    # was managed by this script.
+    local vmin vmax
+    if [[ -f $STATE_DIR/vic_freq ]]; then
+        read -r vmin vmax < "$STATE_DIR/vic_freq"
+    else
+        vmin=$(vic_rates | head -n1); vmax=$(vic_rates | tail -n1)
+    fi
+    echo "$vmin" > "$VIC_DEVFREQ/min_freq"
+    echo "$vmax" > "$VIC_DEVFREQ/max_freq"
     say "clocks restored from $STATE_DIR/l4t_dfs.conf"
 
     head2 "IRQs and perf"
@@ -326,7 +350,7 @@ cmd_restore() {
     cat "$STATE_DIR/perf_event_paranoid" > /proc/sys/kernel/perf_event_paranoid
     say "IRQ affinities and perf_event_paranoid restored"
 
-    rm -f "$STATE_DIR"/{saved,nvpmodel_mode,l4t_dfs.conf,cpu_governors,perf_event_paranoid,default_smp_affinity,irq_affinity,irqbalance}
+    rm -f "$STATE_DIR"/{saved,nvpmodel_mode,l4t_dfs.conf,cpu_governors,vic_freq,perf_event_paranoid,default_smp_affinity,irq_affinity,irqbalance}
     say "done; boot parameters are unchanged (use 'boot-params --remove')"
 }
 
@@ -377,6 +401,10 @@ cmd_verify() {
 
     top=$(gpu_top); mn=$(cat "$GPU_DEVFREQ/min_freq"); mx=$(cat "$GPU_DEVFREQ/max_freq")
     check "GPU min=max=$(hz_to_mhz "$top") MHz (is: $(hz_to_mhz "$mn")/$(hz_to_mhz "$mx"))" \
+        [ "$mn" = "$top" -a "$mx" = "$top" ]
+
+    top=$(vic_rates | tail -n1); mn=$(cat "$VIC_DEVFREQ/min_freq"); mx=$(cat "$VIC_DEVFREQ/max_freq")
+    check "VIC min=max=$(hz_to_mhz "$top") MHz (is: $(hz_to_mhz "$mn")/$(hz_to_mhz "$mx"))" \
         [ "$mn" = "$top" -a "$mx" = "$top" ]
 
     mn=$(cat "$EMC_DEVFREQ/min_freq"); mx=$(cat "$EMC_DEVFREQ/max_freq"); local cur
@@ -445,6 +473,8 @@ cmd_snapshot() {
         printf '\n  },\n'
         printf '  "gpu_hz": {"min": %s, "max": %s, "cur": %s},\n' \
             "$(cat "$GPU_DEVFREQ/min_freq")" "$(cat "$GPU_DEVFREQ/max_freq")" "$(cat "$GPU_DEVFREQ/cur_freq")"
+        printf '  "vic_hz": {"min": %s, "max": %s, "cur": %s},\n' \
+            "$(cat "$VIC_DEVFREQ/min_freq")" "$(cat "$VIC_DEVFREQ/max_freq")" "$(cat "$VIC_DEVFREQ/cur_freq")"
         printf '  "emc_hz": {"min": %s, "max": %s, "cur": %s},\n' \
             "$(cat "$EMC_DEVFREQ/min_freq")" "$(cat "$EMC_DEVFREQ/max_freq")" "$(cat "$EMC_DEVFREQ/cur_freq")"
         printf '  "fan_pwm": %s,\n' "$([[ -n $FAN_PWM ]] && cat "$FAN_PWM" || echo null)"
