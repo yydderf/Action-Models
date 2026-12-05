@@ -426,6 +426,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     print_summary(summary)
     if a.out:
         write_results(Path(a.out), rows, summary, client.metadata)
+        write_jobs(Path(a.out), rows, rec, a.control_hz, period_ns)
     return 1 if summary["errors"] else 0
 
 
@@ -475,6 +476,34 @@ def print_summary(s: dict) -> None:
         if k["late_ms"].get("n"):
             line += f"   missed ticks {k['missed_ticks']}"
         print(line)
+
+
+def write_jobs(out: Path, rows: list[dict], rec: Recording, control_hz: float, period_ns: int) -> None:
+    """jobs.csv in the format every workload writes (workloads/common/jobs.h).
+
+    Release is the scheduled send time when paced, else the actual send (back-to-back). The
+    deadline is the action chunk's execution time: open_loop_horizon / control_hz after release,
+    since the next chunk must arrive before the robot runs out of actions. Each missed tick is a
+    dropped release. Errors count as misses. reset calls are not jobs.
+    """
+    horizon = {m["episode_id"]: m.get("open_loop_horizon") for m in rec.manifest}
+    lines = ["workload,job_id,t_release,t_start,t_end,deadline,missed,dropped"]
+    job = 0
+    for r in rows:
+        if r["kind"] == "reset":
+            continue
+        h = horizon.get(r["episode_id"])
+        chunk_ns = int(h / control_hz * 1e9) if isinstance(h, int) and h > 0 else 0
+        rel = r["sched_ns"] if r["sched_ns"] != "" else r["t_send_ns"]
+        for k in range(int(r["missed_ticks"] or 0), 0, -1):  # releases skipped before this one
+            d_rel = rel - k * period_ns
+            lines.append(f"{rec.vla},{job},{d_rel},0,0,{d_rel + chunk_ns},1,1")
+            job += 1
+        dl = rel + chunk_ns if chunk_ns else 0
+        missed = int(bool(r["error"]) or (dl and r["t_recv_ns"] > dl))
+        lines.append(f"{rec.vla},{job},{rel},{r['t_send_ns']},{r['t_recv_ns']},{dl},{missed},0")
+        job += 1
+    (out / "jobs.csv").write_text("\n".join(lines) + "\n")
 
 
 def write_results(out: Path, rows: list[dict], summary: dict, metadata: Any) -> None:
