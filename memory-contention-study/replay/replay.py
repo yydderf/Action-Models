@@ -11,6 +11,7 @@ bytes, unchanged, to the policy server on this Orin. It records how long each
 call takes, so the server can be measured with no simulator in the loop.
 
   replay.py info recordings/pi05
+  replay.py stub recordings/pi05  --cpus 8          # stand-in server, no model
   replay.py run  recordings/pi05  --rate 2 --duration 600 --out runs/<id>/replay
   replay.py run  recordings/gr00t --rate auto --loops 3 --out runs/<id>/replay
 
@@ -529,6 +530,75 @@ def recorded_kinds(path: Path) -> set[str]:
     return (kinds - FORBIDDEN_KINDS - {None}) or {"infer"}
 
 
+# --------------------------------------------------------------------------- stub
+
+def cmd_stub(a: argparse.Namespace) -> int:
+    """Stand in for the policy server: answer each request with its recorded reply, no model."""
+    if a.cpus:
+        os.sched_setaffinity(0, parse_cpus(a.cpus))
+    path = Path(a.recording)
+    rec = load(path, sorted(recorded_kinds(path)), None)
+    # Exact request bytes -> recorded reply. Identical requests (e.g. GR00T resets) share a reply.
+    replies: dict[bytes, tuple[bytes, int]] = {}
+    for c in rec.calls:
+        replies.setdefault(c.request, (c.response, c.rec_latency_ns))
+    main_kind = DEFAULT_KINDS[rec.transport][0]
+    fallback = next(c for c in rec.calls if c.kind == main_kind)
+    fallback = (fallback.response, fallback.rec_latency_ns)
+    port = a.port or DEFAULT_PORT[rec.transport]
+    counts = {"served": 0, "unmatched": 0}
+
+    def reply_for(req: bytes) -> bytes:
+        hit = replies.get(req)
+        if hit is None:
+            counts["unmatched"] += 1
+            hit = fallback
+        counts["served"] += 1
+        resp, rec_ns = hit
+        delay = rec_ns / 1e9 if a.delay == "recorded" else float(a.delay)
+        if delay > 0:
+            time.sleep(delay)
+        return resp
+
+    print(f"stub: {rec.vla} ({rec.transport}) on {a.host}:{port}, {len(replies)} distinct requests "
+          f"from {len(rec.manifest)} episodes, delay {a.delay}; no model is loaded. Ctrl-C to stop.",
+          file=sys.stderr)
+    try:
+        if rec.transport == TRANSPORT_OPENPI:
+            from websockets.sync.server import serve
+            meta = msgpack.packb(rec.session.get("server_metadata") or {})
+
+            def handler(ws):
+                ws.send(meta)
+                for req in ws:
+                    if isinstance(req, str):
+                        req = req.encode()
+                    ws.send(reply_for(req))
+
+            with serve(handler, a.host, port, compression=None, max_size=None) as server:
+                server.serve_forever()
+        else:
+            import zmq
+            sock = zmq.Context().socket(zmq.REP)
+            sock.bind(f"tcp://{a.host}:{port}")
+            ping = msgpack.packb({"status": "ok", "message": "Server is running"})
+            kill = msgpack.packb({"error": "stub: kill is not supported"})
+            while True:
+                req = sock.recv()
+                resp = replies.get(req)
+                if resp is None and len(req) < 4096:  # small control messages
+                    endpoint = decode(req).get("endpoint")
+                    if endpoint in ("ping", "kill"):
+                        sock.send(ping if endpoint == "ping" else kill)
+                        continue
+                sock.send(reply_for(req))
+    except KeyboardInterrupt:
+        pass
+    print(f"\nstub: served {counts['served']} requests, {counts['unmatched']} not in the recording "
+          f"(answered with the first recorded {main_kind} reply)", file=sys.stderr)
+    return 0
+
+
 # --------------------------------------------------------------------------- main
 
 def main() -> int:
@@ -538,6 +608,15 @@ def main() -> int:
     i = sub.add_parser("info", help="validate a recording and describe it (no network)")
     i.add_argument("recording", help="per-VLA recording directory, e.g. recordings/pi05")
     i.set_defaults(func=cmd_info)
+
+    st = sub.add_parser("stub", help="stand-in policy server that answers with recorded replies (no model)")
+    st.add_argument("recording", help="per-VLA recording directory, e.g. recordings/pi05")
+    st.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
+    st.add_argument("--port", type=int, help="default 8000 for openpi, 5555 for GR00T")
+    st.add_argument("--delay", default="0",
+                    help="seconds to wait before each reply, or 'recorded' for each call's recorded latency (default 0)")
+    st.add_argument("--cpus", help="pin the stub to these CPUs, e.g. 8 (keep it off the cluster being measured)")
+    st.set_defaults(func=cmd_stub)
 
     r = sub.add_parser("run", help="replay a recording against a policy server")
     r.add_argument("recording", help="per-VLA recording directory, e.g. recordings/pi05")
@@ -564,6 +643,12 @@ def main() -> int:
     r.set_defaults(func=cmd_run)
 
     a = p.parse_args()
+    if a.cmd == "stub" and a.delay != "recorded":
+        try:
+            if float(a.delay) < 0:
+                raise ValueError
+        except ValueError:
+            die("--delay must be a non-negative number or 'recorded'")
     if a.cmd == "run" and a.rate != "auto":
         try:
             if float(a.rate) < 0:
